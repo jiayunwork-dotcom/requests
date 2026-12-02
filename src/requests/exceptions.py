@@ -136,6 +136,16 @@ class UnrewindableBodyError(RequestException):
     """Requests encountered an error when trying to rewind a body."""
 
 
+class InvalidDigestResponse(RequestException):
+    """A Digest authentication response could not be verified.
+
+    Raised when :class:`~requests.auth.HTTPDigestAuth` is used with
+    ``verify_response=True`` and the server's challenge or
+    ``Authentication-Info`` response is missing required fields, repeats
+    fields, fails validation, or rejects the authenticated request.
+    """
+
+
 # Warnings
 
 

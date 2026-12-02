@@ -167,6 +167,7 @@ from .exceptions import (
     ConnectTimeout,
     FileModeWarning,
     HTTPError,
+    InvalidDigestResponse,
     JSONDecodeError,
     ReadTimeout,
     RequestException,

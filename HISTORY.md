@@ -4,7 +4,13 @@ Release History
 dev
 ---
 
-- \[Short description of non-trivial change.\]
+- Added ``HTTPDigestAuth(username, password, verify_response=True)`` for
+  mutual Digest authentication. In this mode only GET and HEAD are allowed,
+  every hop starts without credentials and retries once with Digest after a
+  compliant SHA-256/qop=auth challenge, and the authenticated response must
+  pass ``Authentication-Info`` validation. Failures raise the new
+  ``requests.exceptions.InvalidDigestResponse`` exception. The flag defaults
+  to ``False`` and existing Digest behaviour is unchanged.
 
 2.32.5 (2025-08-18)
 -------------------

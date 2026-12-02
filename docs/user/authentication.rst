@@ -66,6 +66,49 @@ and Requests supports this out of the box as well::
     >>> requests.get(url, auth=HTTPDigestAuth('user', 'pass'))
     <Response [200]>
 
+Mutual Digest Authentication
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Pass ``verify_response=True`` to additionally require the server to prove
+that it also knows the shared password before the response is handed back to
+your application::
+
+    >>> from requests.auth import HTTPDigestAuth
+    >>> auth = HTTPDigestAuth('user', 'pass', verify_response=True)
+    >>> requests.get('https://example.com/', auth=auth)
+
+In this mode the exchange is stricter than ordinary Digest authentication:
+
+- Only ``GET`` and ``HEAD`` requests are supported; any other method raises
+  ``ValueError`` before the request is sent.
+- Every hop is first sent without an ``Authorization`` header. A Digest
+  ``Authorization`` header is only added to a single retry after receiving a
+  compliant ``401`` challenge: ``realm`` and ``nonce`` must be present and
+  non-empty, ``algorithm`` must be ``SHA-256`` and ``qop`` must be ``auth``.
+- The authenticated response must contain exactly one
+  ``Authentication-Info`` header with one ``qop``, ``nc``, ``cnonce`` and
+  ``rspauth`` each, matching the values actually sent. ``rspauth`` is verified
+  as ``H(H(user:realm:password):nonce:nc:cnonce:auth:H(:uri))``, where ``H``
+  is the lowercase hexadecimal SHA-256 of the UTF-8 encoded string and
+  ``uri`` is the Digest request-uri that was actually sent.
+- The nonce count (``nc``) is shared across threads for one auth object,
+  starts at 1 for each combination of origin, realm and nonce, increments on
+  every attempt (including failed ones) and is sent as eight lowercase
+  hexadecimal digits.
+- Same-origin redirects re-authenticate on every hop; redirects to another
+  origin (a different scheme, host or effective port) are refused before the
+  next request is sent.
+
+A missing, duplicated or mismatching field, a non-compliant challenge, a
+``401`` returned for the authenticated retry, or an ``nc`` overflow all raise
+:class:`requests.exceptions.InvalidDigestResponse` and close the response.
+The internal ``401`` challenge is never exposed to response hooks, cookies or
+redirect history. With ``stream=True`` the verified response body is still
+read lazily; verification only inspects the response headers.
+
+The flag defaults to ``False``, in which case the legacy Digest behaviour is
+unchanged.
+
 
 OAuth 1 Authentication
 ----------------------

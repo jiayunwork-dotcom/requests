@@ -16,10 +16,119 @@ from base64 import b64encode
 from ._internal_utils import to_native_string
 from .compat import basestring, str, urlparse
 from .cookies import extract_cookies_to_jar
-from .utils import parse_dict_header
+from .exceptions import InvalidDigestResponse
+from .utils import DEFAULT_PORTS, parse_dict_header
 
 CONTENT_TYPE_FORM_URLENCODED = "application/x-www-form-urlencoded"
 CONTENT_TYPE_MULTI_PART = "multipart/form-data"
+
+# Methods allowed when mutual Digest response verification is enabled.
+_VERIFIED_DIGEST_METHODS = ("GET", "HEAD")
+# Maximum value that can be represented by an eight digit lowercase
+# hexadecimal nonce count (nc).
+_MAX_NONCE_COUNT = 0xFFFFFFFF
+
+
+def _sha256_hex(value):
+    """SHA-256 of ``value`` (encoded as UTF-8 when textual), lowercase hex."""
+    if isinstance(value, str):
+        value = value.encode("utf-8")
+    return hashlib.sha256(value).hexdigest()
+
+
+def _digest_origin(url):
+    """Return the (scheme, host, effective port) origin tuple for ``url``."""
+    parsed = urlparse(url)
+    port = parsed.port
+    if port is None:
+        port = DEFAULT_PORTS.get(parsed.scheme.lower())
+    return parsed.scheme.lower(), parsed.hostname, port
+
+
+def _digest_uri(url):
+    """Build the Digest request-uri (path plus query) for ``url``."""
+    parsed = urlparse(url)
+    path = parsed.path or "/"
+    if parsed.query:
+        path += f"?{parsed.query}"
+    return path
+
+
+def _split_auth_params(header_value):
+    """Split a Digest header value into its comma-separated auth-params.
+
+    Commas inside double-quoted strings (including escaped quotes) are kept
+    intact.
+    """
+    tokens = []
+    current = []
+    quoted = False
+    escaped = False
+    for char in header_value:
+        if escaped:
+            current.append(char)
+            escaped = False
+        elif char == "\\":
+            current.append(char)
+            escaped = True
+        elif char == '"':
+            current.append(char)
+            quoted = not quoted
+        elif char == "," and not quoted:
+            tokens.append("".join(current))
+            current = []
+        else:
+            current.append(char)
+    tokens.append("".join(current))
+    return tokens
+
+
+def _parse_single_dict_header(header_value):
+    """Strictly parse one Digest auth-param header line.
+
+    Unlike :func:`requests.utils.parse_dict_header`, this raises on duplicate
+    parameter names and on malformed ``name=value`` pairs, so that a server
+    cannot smuggle a second value past response verification.
+    """
+    result = {}
+    for token in _split_auth_params(header_value):
+        token = token.strip()
+        if not token:
+            continue
+        if "=" not in token:
+            raise InvalidDigestResponse(
+                f"Malformed Digest header parameter: {header_value!r}"
+            )
+        name, value = token.split("=", 1)
+        name = name.strip().lower()
+        value = value.strip()
+        if not name:
+            raise InvalidDigestResponse(
+                f"Malformed Digest header parameter: {header_value!r}"
+            )
+        if value[:1] == value[-1:] == '"':
+            value = value[1:-1]
+        if name in result:
+            raise InvalidDigestResponse(
+                f"Duplicate Digest header parameter {name!r} in {header_value!r}"
+            )
+        result[name] = value
+    return result
+
+
+def _raw_header_values(response, name):
+    """Return every received value of header ``name`` without coalescing.
+
+    urllib3 keeps repeated header lines on the raw response; the case
+    insensitive :class:`~requests.structures.CaseInsensitiveDict` on the
+    Response joins them, which would hide a duplicated field.
+    """
+    raw = getattr(response, "raw", None)
+    headers = getattr(raw, "headers", None)
+    if headers is not None and hasattr(headers, "getlist"):
+        return list(headers.getlist(name))
+    value = response.headers.get(name)
+    return [value] if value is not None else []
 
 
 def _basic_auth_str(username, password):
@@ -105,13 +214,35 @@ class HTTPProxyAuth(HTTPBasicAuth):
 
 
 class HTTPDigestAuth(AuthBase):
-    """Attaches HTTP Digest Authentication to the given Request object."""
+    """Attaches HTTP Digest Authentication to the given Request object.
 
-    def __init__(self, username, password):
+    :param username: Digest username.
+    :param password: Digest password.
+    :param verify_response: When ``True``, additionally require the server to
+        prove it also knows the shared password before the response is handed
+        back to the caller. In this mode every hop is first sent without an
+        ``Authorization`` header and is only retried once with Digest
+        credentials after a compliant ``401`` challenge (``realm`` and
+        ``nonce`` present and non-empty, ``algorithm`` equal to ``SHA-256``,
+        ``qop`` equal to ``auth``). The authenticated response must carry a
+        valid ``Authentication-Info`` header whose ``qop``, ``nc``,
+        ``cnonce`` and ``rspauth`` values match the request. Any deviation
+        raises :class:`~requests.exceptions.InvalidDigestResponse`. Only
+        ``GET`` and ``HEAD`` requests are supported. Defaults to ``False``,
+        which preserves the legacy Digest behaviour.
+    """
+
+    def __init__(self, username, password, verify_response=False):
         self.username = username
         self.password = password
+        self.verify_response = verify_response
         # Keep state in per-thread local storage
         self._thread_local = threading.local()
+        if verify_response:
+            # Nonce counters are shared across threads and keyed by the
+            # (origin, realm, nonce) tuple of the challenge that created them.
+            self._nonce_lock = threading.Lock()
+            self._nonce_counts = {}
 
     def init_per_thread_state(self):
         # Ensure state is initialized just once per-thread
@@ -238,6 +369,222 @@ class HTTPDigestAuth(AuthBase):
         if r.is_redirect:
             self._thread_local.num_401_calls = 1
 
+    # ------------------------------------------------------------------
+    # Mutual response verification (``verify_response=True``)
+    # ------------------------------------------------------------------
+
+    def _next_nonce_count(self, origin, realm, nonce):
+        """Return the next eight digit hex nc for this challenge.
+
+        Counters are shared across threads and start at 1 for every new
+        (origin, realm, nonce) combination. They only ever increase; a failed
+        attempt does not roll them back. Overflow raises the same exception as
+        every other verification failure.
+        """
+        key = (origin, realm, nonce)
+        with self._nonce_lock:
+            count = self._nonce_counts.get(key, 0) + 1
+            if count > _MAX_NONCE_COUNT:
+                raise InvalidDigestResponse(
+                    "Digest nonce count (nc) overflow for nonce "
+                    f"{nonce!r} in realm {realm!r}"
+                )
+            self._nonce_counts[key] = count
+        return count
+
+    def _make_cnonce(self, nonce, count):
+        seed = str(count).encode("utf-8")
+        seed += nonce.encode("utf-8")
+        seed += time.ctime().encode("utf-8")
+        seed += os.urandom(8)
+        return hashlib.sha1(seed).hexdigest()[:16]
+
+    def build_verified_digest_header(self, method, url, chal):
+        """Build the Digest header for a verified-mode retry.
+
+        Returns a tuple of the header value and the auth parameters that the
+        server must echo back in ``Authentication-Info``.
+        """
+        realm = chal["realm"]
+        nonce = chal["nonce"]
+        opaque = chal.get("opaque")
+        origin = _digest_origin(url)
+        count = self._next_nonce_count(origin, realm, nonce)
+        ncvalue = f"{count:08x}"
+        cnonce = self._make_cnonce(nonce, count)
+
+        uri = _digest_uri(url)
+        ha1 = _sha256_hex(f"{self.username}:{realm}:{self.password}")
+        ha2 = _sha256_hex(f"{method}:{uri}")
+        response = _sha256_hex(
+            f"{ha1}:{nonce}:{ncvalue}:{cnonce}:auth:{ha2}"
+        )
+
+        base = (
+            f'username="{self.username}", realm="{realm}", nonce="{nonce}", '
+            f'uri="{uri}", response="{response}", algorithm="SHA-256", '
+            f'qop="auth", nc={ncvalue}, cnonce="{cnonce}"'
+        )
+        if opaque is not None:
+            base += f', opaque="{opaque}"'
+
+        auth_info = {
+            "qop": "auth",
+            "nc": ncvalue,
+            "cnonce": cnonce,
+            "rspauth": _sha256_hex(
+                f"{ha1}:{nonce}:{ncvalue}:{cnonce}:auth:"
+                f'{_sha256_hex(f":{uri}")}'
+            ),
+        }
+        return f"Digest {base}", auth_info
+
+    def _parse_challenge(self, response):
+        """Validate the 401 challenge and return its parsed parameters."""
+        header_lines = _raw_header_values(response, "www-authenticate")
+        if len(header_lines) != 1:
+            raise InvalidDigestResponse(
+                "Expected exactly one WWW-Authenticate header, received "
+                f"{len(header_lines)}",
+                response=response,
+            )
+        header = header_lines[0]
+        scheme, separator, params = header.partition(" ")
+        if not separator or scheme.lower() != "digest":
+            raise InvalidDigestResponse(
+                f"Unsupported authentication challenge: {header!r}",
+                response=response,
+            )
+        chal = _parse_single_dict_header(params)
+        realm = chal.get("realm")
+        nonce = chal.get("nonce")
+        if not realm or not nonce:
+            raise InvalidDigestResponse(
+                "Digest challenge is missing a non-empty realm or nonce",
+                response=response,
+            )
+        if chal.get("algorithm", "MD5").upper() != "SHA-256":
+            raise InvalidDigestResponse(
+                "Digest response verification requires algorithm=SHA-256, "
+                f"got {chal.get('algorithm')!r}",
+                response=response,
+            )
+        if chal.get("qop") != "auth":
+            raise InvalidDigestResponse(
+                "Digest response verification requires qop=auth, "
+                f"got {chal.get('qop')!r}",
+                response=response,
+            )
+        return chal
+
+    def _verify_authentication_info(self, response, expected):
+        """Validate the Authentication-Info header of an authenticated hop."""
+        header_lines = _raw_header_values(response, "authentication-info")
+        if len(header_lines) != 1:
+            raise InvalidDigestResponse(
+                "Expected exactly one Authentication-Info header, received "
+                f"{len(header_lines)}",
+                response=response,
+            )
+        info = _parse_single_dict_header(header_lines[0])
+        for name in ("qop", "nc", "cnonce", "rspauth"):
+            if name not in info:
+                raise InvalidDigestResponse(
+                    f"Authentication-Info header is missing {name!r}",
+                    response=response,
+                )
+            if info[name] != expected[name]:
+                raise InvalidDigestResponse(
+                    f"Authentication-Info {name!r} value {info[name]!r} does "
+                    f"not match the sent value {expected[name]!r}",
+                    response=response,
+                )
+
+    def _check_redirect_origin(self, response):
+        """Reject redirects whose Location points at another origin.
+
+        Runs on the authenticated response, before Requests is allowed to
+        follow the redirect.
+        """
+        if not response.is_redirect:
+            return
+        location = response.headers.get("location")
+        if location is None:
+            return
+        target = urlparse(location)
+        if target.netloc and _digest_origin(location) != _digest_origin(
+            response.request.url
+        ):
+            raise InvalidDigestResponse(
+                "Refusing to follow a cross-origin redirect while Digest "
+                "response verification is enabled: "
+                f"{response.request.url!r} -> {location!r}",
+                response=response,
+            )
+
+    def handle_verified_response(self, r, **kwargs):
+        """Response hook implementing the verified Digest exchange.
+
+        The hook fires once per hop (response hooks are not re-dispatched for
+        the internal retry), so the authenticated retry and every validation
+        of its response happen inline here.
+        """
+        request = r.request
+
+        if r.status_code != 401:
+            # The first response of every hop has to be an anonymous
+            # challenge; anything else means the peer never proved anything.
+            r.close()
+            raise InvalidDigestResponse(
+                "Server answered without issuing a Digest challenge",
+                response=r,
+            )
+
+        try:
+            chal = self._parse_challenge(r)
+        except InvalidDigestResponse:
+            r.close()
+            raise
+
+        # Consume content and release the original connection to allow the
+        # authenticated retry to reuse it. The verified response returned to
+        # the caller is never read here, so streamed bodies stay streamed.
+        r.content
+        r.close()
+
+        if self._thread_local.pos is not None:
+            # Rewind the file position indicator of the body to where
+            # it was to resend the request.
+            request.body.seek(self._thread_local.pos)
+
+        prep = request.copy()
+        extract_cookies_to_jar(prep._cookies, request, r.raw)
+        prep.prepare_cookies(prep._cookies)
+
+        header, auth_info = self.build_verified_digest_header(
+            prep.method, prep.url, chal
+        )
+        prep.headers["Authorization"] = header
+
+        retry = r.connection.send(prep, **kwargs)
+        # The anonymous challenge is internal; do not expose it through
+        # history, cookies or the caller's response hooks.
+        retry.request = prep
+
+        try:
+            if retry.status_code == 401:
+                # Only one authenticated retry is permitted per hop.
+                raise InvalidDigestResponse(
+                    "Digest authentication was rejected by the server",
+                    response=retry,
+                )
+            self._verify_authentication_info(retry, auth_info)
+            self._check_redirect_origin(retry)
+        except InvalidDigestResponse:
+            retry.close()
+            raise
+        return retry
+
     def handle_401(self, r, **kwargs):
         """
         Takes the given response and tries digest-auth, if needed.
@@ -285,6 +632,24 @@ class HTTPDigestAuth(AuthBase):
     def __call__(self, r):
         # Initialize per-thread state, if needed
         self.init_per_thread_state()
+
+        if self.verify_response:
+            if r.method not in _VERIFIED_DIGEST_METHODS:
+                raise ValueError(
+                    "Digest response verification only supports "
+                    f"{', '.join(_VERIFIED_DIGEST_METHODS)} requests, got "
+                    f"{r.method}"
+                )
+            # Each hop starts without credentials; the response hook performs
+            # the challenge/response exchange.
+            r.headers.pop("Authorization", None)
+            try:
+                self._thread_local.pos = r.body.tell()
+            except AttributeError:
+                self._thread_local.pos = None
+            r.register_hook("response", self.handle_verified_response)
+            return r
+
         # If we have a saved nonce, skip the 401
         if self._thread_local.last_nonce:
             r.headers["Authorization"] = self.build_digest_header(r.method, r.url)
@@ -307,6 +672,8 @@ class HTTPDigestAuth(AuthBase):
             [
                 self.username == getattr(other, "username", None),
                 self.password == getattr(other, "password", None),
+                self.verify_response
+                == getattr(other, "verify_response", False),
             ]
         )
 
