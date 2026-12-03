@@ -79,6 +79,14 @@ Authentication
 .. autoclass:: requests.auth.HTTPDigestAuth
 
 
+Exceptions
+----------
+
+.. autoexception:: requests.RequestException
+
+.. autoexception:: requests.ContentIntegrityError
+
+
 
 Encodings
 ---------

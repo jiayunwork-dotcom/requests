@@ -331,6 +331,78 @@ make the request within a ``with`` statement to ensure it's always closed::
     with requests.get('https://httpbin.org/get', stream=True) as r:
         # Do things with the response here.
 
+.. _verified-downloads:
+
+Verified, Resumable Downloads
+-----------------------------
+
+When you already trust a *manifest* for an artifact -- its exact size and one
+lowercase hexadecimal SHA-256 digest per fixed-size block, in offset order --
+:meth:`Session.get_verified <requests.Session.get_verified>` streams the body
+and only releases the bytes of a block once that block's digest has been
+verified. The manifest is checked *before* anything touches the network, so
+bad parameters raise :class:`ValueError` without sending a request::
+
+    import hashlib
+    import requests
+
+    size = 10_485_760          # exact body size in bytes
+    block_size = 1_048_576     # every block is this large, except the last
+
+    sha256_blocks = []         # trusted digests, one per block
+    # ...populate from your trusted release metadata...
+
+    with requests.Session() as session:
+        r = session.get_verified(
+            'https://example.org/artifact.bin',
+            size=size,
+            block_size=block_size,
+            sha256_blocks=sha256_blocks,
+        )
+        r.raise_for_status()
+        with open('artifact.bin', 'wb') as fh:
+            for chunk in r.iter_content(block_size):
+                fh.write(chunk)
+
+The returned response is a normal streamed :class:`~requests.Response`:
+``Response.raw.read()``, :meth:`Response.iter_content() <requests.Response.iter_content>`
+and the first access to :attr:`Response.content <requests.Response.content>`
+share one read cursor. Earlier blocks are delivered without waiting for later
+ones, but no byte of an unverified block is ever exposed. The body is never
+written to disk by Requests and, beyond the network's own buffers and the bytes
+handed to you, at most two block-sized pieces of the body are buffered.
+
+If the connection drops or the body ends early, Requests sends exactly one
+follow-up GET to the final URL of the original request (reusing its
+authentication and TLS settings, without following redirects) with a
+``Range`` header that resumes at the start of the first unverified block. The
+half-received block is discarded and bytes already verified are never delivered
+twice. A suffix response must be ``206`` with
+``Content-Range: bytes <start>-<size-1>/<size>``; a full ``200`` is also
+accepted, in which case the already-verified prefix is skipped.
+
+Digest mismatches, invalid status or ``Content-Encoding`` (only a missing
+encoding or ``identity`` is allowed), invalid ranges, extra bytes past
+``size``, or a failed recovery close the underlying response and raise
+:class:`requests.exceptions.ContentIntegrityError`. The response stays in that
+state: every later read raises the same exception, so check it explicitly and
+do not treat partial output as trustworthy::
+
+    from requests.exceptions import ContentIntegrityError
+
+    try:
+        data = r.content
+    except ContentIntegrityError:
+        # The artifact is not trustworthy; nothing unverified was returned.
+        raise
+
+Always close the response (a ``with`` block on the response works too).
+Closing before verification completes releases the connection immediately,
+delivers no further bytes, never triggers a recovery, and makes later reads
+raise ``ContentIntegrityError``. Session ``response`` hooks run exactly once,
+on the verified final response, and ordinary (non-verified) requests are
+unaffected.
+
 .. _keep-alive:
 
 Keep-Alive

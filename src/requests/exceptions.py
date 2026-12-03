@@ -124,6 +124,20 @@ class ContentDecodingError(RequestException, BaseHTTPError):
     """Failed to decode response content."""
 
 
+class ContentIntegrityError(RequestException):
+    """Verified response content failed integrity validation.
+
+    Raised by :meth:`Session.get_verified` when a streamed response cannot
+    be authenticated against its fixed block manifest: the response status or
+    ``Content-Encoding`` is invalid, a ``Content-Range`` on a recovery request
+    does not match the requested suffix, a block digest does not match, the
+    body contains more or fewer bytes than the declared ``size``, or recovery
+    after a truncated connection fails. The underlying response is closed
+    before the exception is raised and every subsequent read attempt raises
+    the same exception.
+    """
+
+
 class StreamConsumedError(RequestException, TypeError):
     """The content for this response was already consumed."""
 

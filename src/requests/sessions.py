@@ -5,6 +5,7 @@ requests.sessions
 This module provides a Session object to manage and persist settings across
 requests (cookies, auth, proxies).
 """
+
 import os
 import sys
 import time
@@ -49,6 +50,11 @@ from .utils import (  # noqa: F401
     rewind_body,
     should_bypass_proxies,
     to_key_val_list,
+)
+from .verified import (
+    _validate_manifest,
+    _VerifiedRaw,
+    check_verified_final_response,
 )
 
 # Preferred clock, based on which one is more accurate on a given system.
@@ -600,6 +606,139 @@ class Session(SessionRedirectMixin):
 
         kwargs.setdefault("allow_redirects", True)
         return self.request("GET", url, **kwargs)
+
+    def get_verified(self, url, *, size, block_size, sha256_blocks, **kwargs):
+        r"""Sends a streaming GET whose body is verified block by block.
+
+        The manifest (``size``, ``block_size`` and the per-block SHA-256
+        digests) is validated *before* any network contact; invalid arguments
+        raise :class:`ValueError`. The returned :class:`Response` behaves like
+        an ordinary streamed response (``raw.read``, ``iter_content`` and the
+        first read of ``content`` share one read cursor), except that no byte
+        of a block is released until that block's digest has been verified and
+        the body is proven to end exactly at ``size``. Nothing is written to
+        disk and, apart from the network's own buffering and the bytes handed
+        to the caller, at most two block-sized body buffers are held.
+
+        If the connection drops or the body ends early, one follow-up GET is
+        sent to the final URL of the original request (same authentication and
+        TLS settings, no redirect following) with a ``Range`` header resuming
+        at the start of the first unverified block; the half-read block is
+        discarded and already verified bytes are never delivered again.
+
+        Failures (bad status or encoding, invalid ranges, digest mismatches,
+        extra bytes, failed recovery) close the underlying response and raise
+        :class:`requests.exceptions.ContentIntegrityError`; every subsequent
+        read raises the same exception. Session response hooks run exactly
+        once, on the verified final response.
+
+        :param url: URL for the new :class:`Request` object.
+        :param size: exact size of the body in bytes; a positive integer.
+        :param block_size: size of every block except possibly the last one;
+            a positive integer.
+        :param sha256_blocks: iterable of 64-character lowercase hexadecimal
+            SHA-256 digests, one per block in offset order. Its length must
+            equal ``ceil(size / block_size)``.
+        :param \*\*kwargs: Optional arguments that ``request`` takes
+            (``auth``, ``timeout``, ``verify``, ``cert``, ``proxies``,
+            ``cookies``, ``headers``). The response is always streamed and
+            requests always use ``Accept-Encoding: identity``.
+        :rtype: requests.Response
+        """
+        digests = _validate_manifest(size, block_size, sha256_blocks)
+
+        allowed = {
+            "params",
+            "auth",
+            "cookies",
+            "headers",
+            "hooks",
+            "timeout",
+            "verify",
+            "cert",
+            "proxies",
+            "allow_redirects",
+        }
+        unknown = set(kwargs) - allowed
+        if unknown:
+            raise TypeError(
+                f"get_verified() got unexpected keyword argument(s): "
+                f"{', '.join(sorted(unknown))}"
+            )
+
+        headers = dict(kwargs.get("headers") or {})
+        # Every request in this download must ask for the unencoded body;
+        # the server is only allowed to omit the encoding or answer identity.
+        headers["Accept-Encoding"] = "identity"
+
+        # Response hooks are collected up front but suppressed while the
+        # request and its redirect chain are in flight; they run once, on the
+        # verified final response. Keep both session-level and per-request
+        # hooks (merge_hooks would drop one side), preserving session-first
+        # ordering.
+        merged_hooks = default_hooks()
+        merged_hooks["response"] = list(self.hooks.get("response", [])) + list(
+            kwargs.pop("hooks", {}).get("response", [])
+        )
+
+        req = Request(
+            method="GET",
+            url=url,
+            headers=headers,
+            params=kwargs.get("params") or {},
+            auth=kwargs.get("auth"),
+            cookies=kwargs.get("cookies"),
+        )
+        prep = self.prepare_request(req)
+        prep.hooks = default_hooks()
+
+        settings = self.merge_environment_settings(
+            prep.url,
+            dict(kwargs.get("proxies") or {}),
+            True,
+            kwargs.get("verify"),
+            kwargs.get("cert"),
+        )
+        settings["timeout"] = kwargs.get("timeout")
+        settings["allow_redirects"] = kwargs.get("allow_redirects", True)
+
+        resp = self.send(prep, **settings)
+        final_prepared = resp.request
+
+        # A redirect chain may have changed host/scheme, so resolve the
+        # transport settings (proxies, TLS bundle, client cert) for the
+        # final URL; recovery requests must use exactly this configuration.
+        recovery_settings = self.merge_environment_settings(
+            final_prepared.url,
+            dict(kwargs.get("proxies") or {}),
+            True,
+            kwargs.get("verify"),
+            kwargs.get("cert"),
+        )
+        recovery_settings["timeout"] = kwargs.get("timeout")
+        recovery_settings["allow_redirects"] = False
+
+        try:
+            check_verified_final_response(resp)
+            verified_raw = _VerifiedRaw(
+                resp,
+                self,
+                final_prepared,
+                recovery_settings,
+                size,
+                block_size,
+                digests,
+            )
+        except BaseException:
+            resp.close()
+            raise
+
+        resp.raw = verified_raw
+        # Marks the response as the verified one; response hooks see exactly
+        # this object and are invoked exactly once.
+        resp.is_verified = True
+
+        return dispatch_hook("response", merged_hooks, resp, **recovery_settings)
 
     def options(self, url, **kwargs):
         r"""Sends a OPTIONS request. Returns :class:`Response` object.

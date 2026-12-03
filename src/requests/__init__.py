@@ -165,6 +165,7 @@ from .api import delete, get, head, options, patch, post, put, request
 from .exceptions import (
     ConnectionError,
     ConnectTimeout,
+    ContentIntegrityError,
     FileModeWarning,
     HTTPError,
     InvalidDigestResponse,

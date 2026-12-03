@@ -4,6 +4,16 @@ Release History
 dev
 ---
 
+- Added ``Session.get_verified(url, *, size, block_size, sha256_blocks)`` for
+  streaming downloads authenticated against a fixed, trusted block manifest.
+  A block's bytes are only released after its SHA-256 verifies, the body must
+  end exactly at ``size``, and a truncated connection is resumed with a single
+  suffix GET (already-verified bytes are never delivered twice). Invalid
+  status, encoding, ranges, digests, extra body bytes, or failed recovery
+  close the response and raise the new
+  ``requests.exceptions.ContentIntegrityError``. Manifests are validated before
+  any network contact; ordinary requests are unchanged.
+
 - Added ``HTTPDigestAuth(username, password, verify_response=True)`` for
   mutual Digest authentication. In this mode only GET and HEAD are allowed,
   every hop starts without credentials and retries once with Digest after a
